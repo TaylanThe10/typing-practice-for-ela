@@ -3225,7 +3225,7 @@ function vsGen(n) {   // the same words on every device: seeded, plain english, 
 }
 function vsServer() {
   let s = String(S.vsServer || VS_SERVER || '').trim();
-  if (!s && /^https?:$/.test(location.protocol) && !(location.hostname === 'localhost' && !location.port)) s = location.origin;
+  if (!s && /^https?:$/.test(location.protocol) && !(location.hostname === 'localhost' && !location.port) && !/\.github\.io$/i.test(location.hostname)) s = location.origin;
   if (!s) return '';
   if (!/^[a-z]+:\/\//i.test(s)) s = 'https://' + s;
   return s.replace(/^http/i, 'ws').replace(/\/+$/, '');
