@@ -278,6 +278,7 @@ nav.icons{display:flex;align-items:center;gap:0;flex:none}
 @media (max-width:480px){.vres{grid-template-columns:32px minmax(0,1fr) auto auto auto;gap:9px}.vres .va{display:none}}
 .vround .vacts,.vround .vauto{justify-content:center;text-align:center}
 .vround .vemotes{justify-content:center}
+.vround .vnote{text-align:center}
 .vround .vleave{align-self:center}
 .vdots{display:inline-flex;gap:4px;flex:none}
 .vdots i{width:8px;height:8px;border-radius:50%;box-shadow:inset 0 0 0 1.5px color-mix(in srgb,var(--sub) 70%,transparent)}
@@ -3185,10 +3186,6 @@ function frame(now) {
 }
 
 /* =================== versus (multiplayer) =================== */
-// Online play goes through the keyfall server (the "server" folder, put on Cloudflare).
-// When the game is opened from that server, it finds it by itself. For the app build, put the
-// server address here, e.g. 'keyfall.yourname.workers.dev'. It can also be set in versus → server.
-const VS_SERVER = '';
 const VS_PROTOCOL = 1;
 const VS_EMOTES = ['gg', 'nice', 'close one', 'rematch?', 'so fast', 'oops'];
 const VS_KIND = { race: 'race', survival: 'survival battle', mix: 'mix' };
@@ -3223,42 +3220,393 @@ function vsGen(n) {   // the same words on every device: seeded, plain english, 
   Math.random = VS.rng; S.language = 'english'; S.punctuation = false; S.numbers = false;
   try { return genWords(n); } finally { Math.random = r; S.language = keep[0]; S.punctuation = keep[1]; S.numbers = keep[2]; }
 }
-function vsServer() {
-  let s = String(S.vsServer || VS_SERVER || '').trim();
-  if (!s && /^https?:$/.test(location.protocol) && !(location.hostname === 'localhost' && !location.port) && !/\.github\.io$/i.test(location.hostname)) s = location.origin;
-  if (!s) return '';
-  if (!/^[a-z]+:\/\//i.test(s)) s = 'https://' + s;
-  return s.replace(/^http/i, 'ws').replace(/\/+$/, '');
-}
 const vsSi = (k, w = 18) => sv(VS_ICO[k], w);
 const vsDots = (n, need) => need > 1 ? `<span class="vdots">${Array.from({ length: need }, (_, i) => `<i${i < n ? ' class="on"' : ''}></i>`).join('')}</span>` : '';
 const vsNeed = () => VS.rounds === 3 ? 2 : 1;
 
-/* ---- connection ---- */
-function vsConnect(q) {
-  const base = vsServer();
-  if (!base) { VS.err = 'online needs the keyfall server. open server settings below.'; vsRender(); return; }
+/* ---- online: Supabase Realtime ----
+   No server code. Players meet on Realtime channels; the room's host (the player who
+   has been in the room longest) runs the match, and if they leave, the next one takes over. */
+const SB_URL = 'https://ymndmfafxubfbesjavwh.supabase.co';
+const SB_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InltbmRtZmFmeHViZmJlc2phdndoIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTcxODc2NTYsImV4cCI6MjExMjc2MzY1Nn0.8tjIz1qEDAiE3LYn5f4XU8rIGYneMb7TJ6kZ-vecTbE';   // public anon key (safe to ship)
+function sbConf() { try { const o = JSON.parse(localStorage.getItem('kf_sb') || 'null'); if (o && o.url && o.key) return o; } catch (e) {} return { url: SB_URL, key: SB_KEY }; }
+const NET = { rt: null, ch: null, lobby: null, room: null, pres: {}, lpres: {}, code: '', pub: false, joinT: 0, hostId: '', adv: '', tok: null };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const VS_MAX = 4;
+const vsCode = () => Array.from({ length: 4 }, () => 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[Math.floor(Math.random() * 31)]).join('');
+
+// tiny Realtime client: protocol 1.0.0, broadcast + presence
+function RT(conf, onDown) {
+  const url = conf.url.replace(/^http/i, 'ws').replace(/\/+$/, '') + '/realtime/v1/websocket?apikey=' + encodeURIComponent(conf.key) + '&vsn=1.0.0';
+  let ws = null, ref = 0, hb = 0, done = false;
+  const chans = new Map(), waits = new Map();
+  const push = (topic, event, payload, jr, r = String(++ref)) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ topic, event, payload, ref: r, join_ref: jr || null })); return r; };
+  const down = () => { if (done) return; done = true; clearInterval(hb); onDown && onDown(); };
+  return {
+    open: () => new Promise((res, rej) => {
+      try { ws = new WebSocket(url); } catch (e) { return rej(e); }
+      const tm = setTimeout(() => { rej(new Error('timeout')); try { ws.close(); } catch (e) {} }, 9000);
+      ws.onopen = () => { clearTimeout(tm); hb = setInterval(() => push('phoenix', 'heartbeat', {}), 25000); res(); };
+      ws.onclose = () => { clearTimeout(tm); rej(new Error('closed')); down(); };
+      ws.onerror = () => {};
+      ws.onmessage = ev => {
+        let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+        if (m.event === 'phx_reply') { const w = waits.get(m.ref); if (w) { waits.delete(m.ref); w(m.payload); } return; }
+        const c = chans.get(m.topic); if (!c) return;
+        const p = m.payload || {};
+        if (m.event === 'broadcast') c.on('b', p.event, p.payload || {});
+        else if (m.event === 'presence_state') c.on('ps', p);
+        else if (m.event === 'presence_diff') c.on('pd', p);
+        else if (m.event === 'phx_close' || m.event === 'phx_error') c.on('x');
+        else if (m.event === 'system' && p.status === 'error') c.on('x', p.message);
+      };
+    }),
+    join(name, key, on) {
+      const topic = 'realtime:' + name, jr = String(++ref);
+      const ch = {
+        send: (event, payload) => push(topic, 'broadcast', { type: 'broadcast', event, payload }, jr),
+        track: meta => push(topic, 'presence', { type: 'presence', event: 'track', payload: meta }, jr),
+        leave: () => { if (!chans.has(topic)) return; chans.delete(topic); push(topic, 'phx_leave', {}, jr); },
+      };
+      chans.set(topic, { on });
+      return new Promise((res, rej) => {
+        const tm = setTimeout(() => { waits.delete(jr); rej(new Error('join timeout')); }, 9000);
+        waits.set(jr, p => { clearTimeout(tm); p && p.status === 'ok' ? res(ch) : rej(new Error((p && p.response && p.response.reason) || 'join failed')); });
+        push(topic, 'phx_join', { config: { broadcast: { ack: false, self: false }, presence: { enabled: true, key }, private: false } }, jr, jr);
+      });
+    },
+    close() { done = true; clearInterval(hb); try { ws && ws.close(1000); } catch (e) {} },
+  };
+}
+function presApply(map, k, a) {   // keep {key: latest meta} in step with presence_state / presence_diff
+  if (k === 'ps') { for (const key in map) delete map[key]; for (const key in a) { const ms = a[key].metas || []; if (ms.length) map[key] = ms[ms.length - 1]; } return; }
+  for (const key in (a.leaves || {})) { const gone = (a.leaves[key].metas || []).map(x => x.phx_ref); if (map[key] && gone.includes(map[key].phx_ref)) delete map[key]; }
+  for (const key in (a.joins || {})) { const ms = a.joins[key].metas || []; if (ms.length) map[key] = ms[ms.length - 1]; }
+}
+
+async function vsConnect(q) {
+  const conf = sbConf();
+  if (!conf.key) { VS.err = "online play isn't switched on in this copy of keyfall yet."; return vsRender(); }
   vsClose();
   VS.err = ''; VS.busy = q.quick ? 'finding a match…' : 'connecting…'; VS.online = true; VS.searchT0 = performance.now();
   vsRender();
   if (!VS.id) VS.id = 'p' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
-  const qs = new URLSearchParams(q);
-  let ws;
-  try { ws = new WebSocket(base + '/api/ws?' + qs); } catch (e) { VS.busy = ''; VS.err = 'that server address does not work'; return vsRender(); }
-  VS.ws = ws;
-  const tm = setTimeout(() => { if (VS.ws === ws && ws.readyState !== 1) { vsClose(); VS.err = "can't reach the keyfall server. check your internet or the server address."; vsGoHome(); } }, 8000);
-  ws.onopen = () => { clearTimeout(tm); vsSend({ t: 'join', v: VS_PROTOCOL, id: VS.id, name: vsName() }); };
-  ws.onmessage = ev => { if (VS.ws !== ws) return; let m; try { m = JSON.parse(ev.data); } catch (e) { return; } vsMsg(m); };
-  ws.onclose = () => {
-    clearTimeout(tm);
-    if (VS.ws !== ws) return;
-    VS.ws = null;
-    if (VS.online && VS.screen !== 'home') { VS.err = VS.err || 'lost connection to the server'; vsStopRun(); vsGoHome(); }
-  };
+  const tok = NET.tok = {};
+  const rt = RT(conf, () => { if (NET.rt === rt) vsNetDown(); });
+  NET.rt = rt;
+  try {
+    await rt.open();
+    if (NET.tok !== tok) return;
+    let code = q.room || '', pub = !!q.quick;
+    if (pub) code = await vsFindPublic(tok);
+    if (NET.tok !== tok) return;
+    await vsJoinRoom(code || vsCode(), { mustExist: !!q.room, pub, tok });
+  } catch (e) {
+    if (NET.tok !== tok) return;
+    vsClose(); VS.err = "can't reach the game server right now. check your internet and try again."; vsGoHome();
+  }
 }
-function vsSend(o) { const ws = VS.ws; if (ws && ws.readyState === 1) try { ws.send(JSON.stringify(o)); } catch (e) {} }
-function vsClose() { const ws = VS.ws; VS.ws = null; if (ws) try { ws.close(1000); } catch (e) {} }
-function vsLeave() { vsClose(); VS.online = false; VS.code = ''; VS.players = []; VS.end = null; VS.busy = ''; vsStopRun(); vsGoHome(); }
+async function vsLobby() {   // where public rooms advertise themselves for quick match
+  if (NET.lobby) return NET.lobby;
+  NET.lpres = {};
+  NET.lobby = await NET.rt.join('kf-lobby', 'L' + VS.id, (k, a) => {
+    if (k === 'ps' || k === 'pd') { presApply(NET.lpres, k, a); vsMaybeMerge(); }
+    else if (k === 'x') vsNetDown();
+  });
+  return NET.lobby;
+}
+function vsOpenRooms() {
+  const now = Date.now();
+  return Object.values(NET.lpres).filter(m => m.code && m.open && m.n > 0 && m.n < VS_MAX && now - m.t < 15 * 60000 && m.code !== NET.code);
+}
+async function vsFindPublic(tok) {
+  await vsLobby();
+  await sleep(1100);   // let the lobby's presence list arrive
+  if (NET.tok !== tok) return '';
+  const open = vsOpenRooms().sort((a, b) => b.n - a.n || a.t - b.t);
+  return open.length ? open[0].code : '';
+}
+function vsMaybeMerge() {
+  // two people pressing quick match at once each make a room. the newer one moves to the older one.
+  const R = NET.room;
+  if (!R || !R.pub || R.phase !== 'lobby' || R.players.size !== 1) return;
+  const older = vsOpenRooms().filter(m => m.code < R.code).sort((a, b) => a.code < b.code ? -1 : 1)[0];   // same answer on every device
+  if (older) vsSwitchRoom(older.code);
+}
+async function vsSwitchRoom(code) {
+  const tok = NET.tok;
+  if (NET.room) { NET.room.clearTimers(); NET.room = null; }
+  if (NET.lobby) NET.lobby.track({ code: NET.code, n: 0, open: false, t: Date.now() });
+  NET.adv = '';
+  if (NET.ch) { NET.ch.leave(); NET.ch = null; }
+  try { await vsJoinRoom(code, { mustExist: true, pub: true, tok }); }
+  catch (e) { if (NET.tok === tok) { vsClose(); VS.err = 'lost connection to the game server'; vsGoHome(); } }
+}
+async function vsJoinRoom(code, o) {
+  NET.code = code; NET.pub = o.pub; NET.pres = {}; NET.joinT = Date.now(); NET.hostId = ''; NET.me = null;
+  NET.ch = await NET.rt.join('kf-room-' + code, VS.id, (k, a, b) => vsNetEvent(k, a, b));
+  if (NET.tok !== o.tok) return;
+  NET.me = { id: VS.id, t: NET.joinT, name: vsName() };
+  NET.ch.track(NET.me);
+  await sleep(1000);   // let presence settle so we know who's here
+  if (NET.tok !== o.tok) return;
+  const others = Object.keys(NET.pres).filter(k => k !== VS.id);
+  if (!others.length) {
+    if (o.mustExist) { vsClose(); VS.err = o.pub ? 'that match filled up. try quick match again.' : 'no room with that code. check it and try again.'; return vsGoHome(); }
+    vsBecomeHost(null);
+  } else vsElect();
+}
+function vsHostOf() {   // whoever has been in the room longest
+  const ms = Object.values(NET.pres).filter(m => m && m.id);
+  ms.sort((a, b) => a.t - b.t || (a.id < b.id ? -1 : 1));
+  return ms.length ? ms[0].id : '';
+}
+function vsElect() {
+  const h = vsHostOf(); if (!h) return;
+  if (h === VS.id) {
+    if (!NET.room) vsBecomeHost(VS.lastRoom);
+  } else {
+    if (NET.room && NET.room.players.size <= 1) { NET.room.clearTimers(); NET.room = null; if (NET.lobby) NET.lobby.track({ code: NET.code, n: 0, open: false, t: Date.now() }); NET.adv = ''; }
+    if (!NET.room && NET.lobby) { NET.lobby.leave(); NET.lobby = null; NET.lpres = {}; }
+    if (!NET.room && NET.hostId !== h) {
+      const first = !NET.hostId; NET.hostId = h;
+      if (first) NET.ch.send('c', { f: VS.id, m: { t: 'join', v: VS_PROTOCOL, id: VS.id, name: vsName() } });
+    }
+  }
+}
+function vsBecomeHost(prev) {
+  NET.hostId = VS.id;
+  const R = NET.room = new VsRoom(NET.code, NET.pub);
+  if (prev && prev.players && prev.players.some(p => p.id === VS.id)) {
+    // the host left: carry on with everyone who's still here
+    R.cfg = prev.cfg; R.round = prev.round;
+    for (const p of prev.players) if (NET.pres[p.id]) R.players.set(p.id, R.newPlayer(p.id, p.name, p.wins));
+    R.host = VS.id;
+    if (prev.phase === 'play' || prev.phase === 'between') { R.phase = 'play'; R.finishMatch('the host left'); }
+    else { R.phase = prev.phase === 'over' ? 'over' : 'lobby'; R.autoStart(); R.sync(); }
+  } else R.recv(VS.id, { t: 'join', v: VS_PROTOCOL, id: VS.id, name: vsName() });
+  if (NET.pub) vsLobby().then(vsAdvertise).catch(() => {});
+}
+function vsAdvertise() {
+  const R = NET.room; if (!NET.pub || !NET.lobby || !R) return;
+  const meta = { code: R.code, n: R.players.size, open: R.phase === 'lobby' && R.players.size < VS_MAX, t: R.created };
+  const s = JSON.stringify(meta); if (s === NET.adv) return; NET.adv = s;
+  NET.lobby.track(meta);
+}
+function vsNetEvent(k, a, b) {
+  if (k === 'x') return vsNetDown();
+  if (k === 'ps' || k === 'pd') {
+    const before = new Set(Object.keys(NET.pres));
+    presApply(NET.pres, k, a);
+    if (NET.me && !NET.pres[VS.id]) NET.pres[VS.id] = NET.me;   // always count yourself, whatever order the lists arrive in
+    if (NET.room) for (const id of before) if (!NET.pres[id] && NET.room.players.has(id)) NET.room.leave(NET.room.players.get(id));
+    if (NET.ch && Date.now() - NET.joinT > 900) vsElect();
+    return;
+  }
+  // broadcasts
+  if (a === 'c') { if (NET.room && b.f) NET.room.recv(String(b.f), b.m); return; }
+  if (a === 's') { if (b.ex === VS.id || (b.to && b.to !== VS.id) || !b.m) return; return vsMsg(b.m); }
+  if (a === 'p') { if (!b.f) return; if (NET.room) NET.room.recv(String(b.f), Object.assign({ t: 'p' }, b)); return vsMsg({ t: 'p', id: b.f, c: b.c, b: b.b }); }
+}
+function vsOut(o, to, ex) {   // the host sends a room message
+  if ((!to || to === VS.id) && ex !== VS.id) setTimeout(() => vsMsg(o), 0);
+  if (to !== VS.id && NET.ch) NET.ch.send('s', { to: to || null, ex: ex || null, m: o });
+}
+function vsSend(o) {
+  if (!VS.online) return;
+  if (o.t === 'p') { if (NET.ch) NET.ch.send('p', { f: VS.id, c: o.c, b: o.b, w: o.w, a: o.a }); if (NET.room) NET.room.recv(VS.id, o); return; }
+  if (NET.room) { const R = NET.room; setTimeout(() => R.recv(VS.id, o), 0); }
+  else if (NET.ch) NET.ch.send('c', { f: VS.id, m: o });
+}
+function vsClose() {
+  NET.tok = null;
+  if (NET.room) { NET.room.clearTimers(); NET.room = null; }
+  if (NET.ch) NET.ch.leave(); if (NET.lobby) NET.lobby.leave();
+  const rt = NET.rt; NET.rt = NET.ch = NET.lobby = null; NET.me = null; NET.pres = {}; NET.lpres = {}; NET.adv = ''; NET.hostId = '';
+  if (rt) setTimeout(() => rt.close(), 50);
+  VS.ws = null;
+}
+function vsNetDown() { if (!VS.online) return; vsClose(); VS.err = VS.err || 'lost connection to the game server'; vsStopRun(); vsGoHome(); }
+function vsLeave() { vsClose(); VS.online = false; VS.code = ''; VS.players = []; VS.end = null; VS.busy = ''; VS.lastRoom = null; vsStopRun(); vsGoHome(); }
+
+// the match itself, run by the room's host
+const vsNum = (v, lo, hi, d = 0) => { v = Number(v); return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d; };
+const vsClean = s => (String(s || '').replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 14)) || 'player';
+class VsRoom {
+  constructor(code, pub) {
+    this.code = code; this.pub = pub; this.created = Date.now();
+    this.players = new Map(); this.host = null;
+    this.cfg = pub ? { kind: 'mix', rounds: 3 } : { kind: 'race', rounds: 3 };
+    this.phase = 'lobby'; this.round = 0; this.kind = 'race'; this.timers = {}; this.autoAt = 0;
+  }
+  newPlayer(id, name, wins = 0) { return { id, name, wins, ready: false, c: 0, b: 0, fin: 0, dead: 0, wpm: 0, acc: 0, inRound: false }; }
+  send(p, o) { vsOut(o, p.id || p); }
+  all(o, except) { vsOut(o, null, except ? except.id : null); }
+  recv(id, m) {
+    if (!m || typeof m.t !== 'string') return;
+    if (m.t === 'join') return this.join(id, m);
+    const p = this.players.get(id); if (!p) return;
+    try { this.onMsg(p, m); } catch (e) {}
+  }
+  join(id, m) {
+    const no = msg => vsOut({ t: 'err', m: msg }, id);
+    if (m.v !== VS_PROTOCOL) return no('update keyfall to play online');
+    const old = this.players.get(id);
+    if (!old && this.players.size >= VS_MAX) return no('that room is full');
+    if (!old && this.phase !== 'lobby' && this.phase !== 'over') return no('that match already started');
+    let name = vsClean(m.name);
+    const taken = new Set([...this.players.values()].filter(x => x.id !== id).map(x => x.name.toLowerCase()));
+    if (taken.has(name.toLowerCase())) { let k = 2; while (taken.has((name.slice(0, 12) + ' ' + k).toLowerCase())) k++; name = name.slice(0, 12) + ' ' + k; }
+    const p = old || this.newPlayer(id, name); p.name = name;
+    this.players.set(id, p);
+    if (!this.host || !this.players.has(this.host)) this.host = id;
+    vsOut({ t: 'hello', id, code: this.code, pub: this.pub }, id);
+    if (this.phase === 'over') this.toLobby();
+    this.autoStart(); this.sync();
+  }
+  leave(p) {
+    if (this.players.get(p.id) !== p) return;
+    this.players.delete(p.id);
+    if (!this.players.size) { this.clearTimers(); return; }
+    if (this.host === p.id) this.host = this.players.keys().next().value;
+    this.all({ t: 'left', id: p.id, name: p.name });
+    if (this.phase === 'play') this.checkEnd();
+    else if (this.phase === 'between' && this.players.size < 2) this.finishMatch();
+    this.autoStart(); this.sync();
+  }
+  sync() {
+    const players = [...this.players.values()].map(p => ({ id: p.id, name: p.name, wins: p.wins, ready: p.ready }));
+    this.all({ t: 'room', code: this.code, pub: this.pub, host: this.host, cfg: this.cfg, phase: this.phase, round: this.round, players, auto: this.autoAt ? Math.max(0, this.autoAt - Date.now()) : 0 });
+    vsAdvertise();
+  }
+  onMsg(p, m) {
+    switch (m.t) {
+      case 'cfg':
+        if (p.id !== this.host || this.phase !== 'lobby' || this.pub) return;
+        this.cfg = { kind: ['race', 'survival', 'mix'].includes(m.kind) ? m.kind : 'race', rounds: m.rounds === 1 ? 1 : 3 };
+        return this.sync();
+      case 'ready':
+        if (this.phase !== 'lobby') return;
+        p.ready = !!m.v; this.sync();
+        if (this.players.size >= 2 && [...this.players.values()].every(x => x.ready)) this.startMatch();
+        return;
+      case 'start':
+        if (p.id === this.host && this.phase === 'lobby' && this.players.size >= 2) this.startMatch();
+        return;
+      case 'again':
+        if (this.phase === 'over') { this.toLobby(); this.sync(); }
+        return;
+      case 'emote': {
+        const e = VS_EMOTES[vsNum(m.e, 0, VS_EMOTES.length - 1, 0) | 0];
+        const now = Date.now(); if (now - (p.emoteAt || 0) < 900) return; p.emoteAt = now;
+        return this.all({ t: 'emote', id: p.id, e });
+      }
+      case 'p':   // progress goes straight to everyone; the host just keeps score
+        if (this.phase !== 'play' || !p.inRound) return;
+        p.c = vsNum(m.c, 0, 100000, p.c); p.b = vsNum(m.b, 0, 15, p.b);
+        if (!p.fin && !p.dead) { p.wpm = vsNum(m.w, 0, 400, p.wpm); p.acc = vsNum(m.a, 0, 100, p.acc); }
+        return;
+      case 'atk': {
+        if (this.phase !== 'play' || this.kind !== 'survival' || !p.inRound || p.dead) return;
+        const now = Date.now(); if (now - (p.atkAt || 0) < 700) return; p.atkAt = now;
+        const amt = vsNum(m.amt, 0.5, 3, 1.5);
+        const targets = [...this.players.values()].filter(x => x !== p && x.inRound && !x.dead);
+        if (!targets.length) return;
+        const to = targets[Math.floor(Math.random() * targets.length)];
+        return this.all({ t: 'atk', from: p.id, to: to.id, amt });
+      }
+      case 'fin':
+        if (this.phase !== 'play' || this.kind !== 'race' || !p.inRound || p.fin) return;
+        p.fin = Date.now(); p.wpm = vsNum(m.wpm, 0, 400); p.acc = vsNum(m.acc, 0, 100); p.c = vsNum(m.c, 0, 100000, p.c);
+        this.all({ t: 'fin', id: p.id, time: (p.fin - this.goAt) / 1000 });
+        if (!this.timers.close) { this.all({ t: 'closing', in: 20000 }); this.timers.close = setTimeout(() => this.endRound(), 20000); }
+        return this.checkEnd();
+      case 'dead':
+        if (this.phase !== 'play' || this.kind !== 'survival' || !p.inRound || p.dead) return;
+        p.dead = Date.now(); p.wpm = vsNum(m.wpm, 0, 400); p.acc = vsNum(m.acc, 0, 100);
+        this.all({ t: 'out', id: p.id, time: (p.dead - this.goAt) / 1000 });
+        return this.checkEnd();
+    }
+  }
+  autoStart() {   // quick-match rooms start by themselves: 10s after a 2nd player, 3s once full
+    if (!this.pub || this.phase !== 'lobby') return;
+    clearTimeout(this.timers.auto);
+    const n = this.players.size;
+    if (n < 2) { this.autoAt = 0; return; }
+    const wait = n >= VS_MAX ? 3000 : this.autoAt ? Math.max(3000, this.autoAt - Date.now()) : 10000;
+    this.autoAt = Date.now() + wait;
+    this.timers.auto = setTimeout(() => { if (this.players.size >= 2) this.startMatch(); }, wait);
+  }
+  startMatch() {
+    clearTimeout(this.timers.auto); this.autoAt = 0;
+    for (const p of this.players.values()) { p.wins = 0; p.ready = false; }
+    this.round = 0; this.startRound();
+  }
+  startRound() {
+    this.clearTimers();
+    this.round++;
+    const k = this.cfg.kind;
+    this.kind = k === 'mix' ? (this.round % 2 ? 'race' : 'survival') : k;
+    this.phase = 'play';
+    this.seed = (Math.random() * 2 ** 31) | 0;
+    const lead = 3200;
+    this.goAt = Date.now() + lead; this.roundN = this.players.size;
+    for (const p of this.players.values()) Object.assign(p, { c: 0, b: 10, fin: 0, dead: 0, wpm: 0, acc: 0, inRound: true });
+    this.sync();
+    this.all({ t: 'go', seed: this.seed, kind: this.kind, round: this.round, rounds: this.cfg.rounds, in: lead });
+    this.timers.cap = setTimeout(() => this.endRound(), lead + (this.kind === 'race' ? 150000 : 300000));
+  }
+  checkEnd() {
+    if (this.phase !== 'play') return;
+    const ps = [...this.players.values()].filter(p => p.inRound);
+    if (!ps.length) return this.endRound();
+    if (this.kind === 'race') { if (ps.every(p => p.fin)) this.endRound(); }
+    else { const alive = ps.filter(p => !p.dead); if (alive.length === 0 || (alive.length <= 1 && this.roundN >= 2)) this.endRound(); }
+  }
+  endRound() {
+    if (this.phase !== 'play') return;
+    this.clearTimers();
+    const ps = [...this.players.values()].filter(p => p.inRound), now = Date.now();
+    const order = this.kind === 'race'
+      ? ps.sort((a, b) => (a.fin && b.fin) ? a.fin - b.fin : a.fin ? -1 : b.fin ? 1 : b.c - a.c)
+      : ps.sort((a, b) => (b.dead || now + 1) - (a.dead || now + 1));
+    const standings = order.map((p, i) => ({
+      id: p.id, name: p.name, place: i + 1, wpm: Math.round(p.wpm), acc: Math.round(p.acc),
+      time: this.kind === 'race' ? (p.fin ? (p.fin - this.goAt) / 1000 : 0) : ((p.dead || now) - this.goAt) / 1000,
+      done: this.kind === 'race' ? !!p.fin : !p.dead,
+    }));
+    const winner = order[0]; if (winner) winner.wins++;
+    for (const p of this.players.values()) p.inRound = false;
+    const need = this.cfg.rounds === 3 ? 2 : 1;
+    const champ = [...this.players.values()].find(p => p.wins >= need);
+    const over = !!champ || this.players.size < 2;
+    const wins = Object.fromEntries([...this.players.values()].map(p => [p.id, p.wins]));
+    if (over) {
+      this.phase = 'over';
+      this.all({ t: 'end', round: this.round, kind: this.kind, winner: winner && winner.id, standings, wins, over: true, champ: (champ || winner || {}).id || null });
+    } else {
+      this.phase = 'between';
+      this.all({ t: 'end', round: this.round, kind: this.kind, winner: winner && winner.id, standings, wins, over: false, next: 6000 });
+      this.timers.next = setTimeout(() => { if (this.players.size >= 2) this.startRound(); else this.finishMatch(); }, 6000);
+    }
+    this.sync();
+  }
+  finishMatch(why) {
+    this.clearTimers();
+    const best = [...this.players.values()].sort((a, b) => b.wins - a.wins)[0];
+    this.phase = 'over';
+    this.all({ t: 'end', round: this.round, kind: this.kind, winner: null, standings: [], wins: Object.fromEntries([...this.players.values()].map(p => [p.id, p.wins])), over: true, champ: best ? best.id : null, forfeit: true, why: why || '' });
+    this.sync();
+  }
+  toLobby() {
+    this.clearTimers();
+    this.phase = 'lobby'; this.round = 0;
+    for (const p of this.players.values()) { p.wins = 0; p.ready = false; p.inRound = false; }
+    this.autoStart();
+  }
+  clearTimers() { for (const k in this.timers) clearTimeout(this.timers[k]); this.timers = {}; }
+}
+
 function vsGoHome() { VS.screen = 'home'; VS.busy = ''; VS.local = null; vsRender(); }
 function vsStopRun() { if (phase === 'run') { phase = 'idle'; app.classList.remove('danger'); $('wordsWrap').classList.remove('counting'); syncViews(); } }
 
@@ -3267,7 +3615,7 @@ function vsMsg(m) {
     case 'hello': VS.id = m.id; VS.code = m.code; VS.pub = m.pub; VS.busy = ''; VS.screen = 'lobby'; VS.end = null; VS.searchT0 = performance.now(); sfx.wave(); break;
     case 'room': {
       const before = VS.players.map(p => p.id);
-      VS.players = m.players; VS.host = m.host; VS.cfg = m.cfg; VS.rphase = m.phase; VS.pub = m.pub; VS.code = m.code;
+      VS.players = m.players; VS.host = m.host; VS.cfg = m.cfg; VS.rphase = m.phase; VS.pub = m.pub; VS.code = m.code; VS.lastRoom = m;
       VS.auto = m.auto; VS.autoT0 = performance.now();
       if (m.phase === 'lobby' && VS.screen === 'round') { VS.screen = 'lobby'; VS.end = null; }
       if (VS.screen === 'lobby') { for (const p of m.players) if (!before.includes(p.id) && p.id !== VS.id && before.length) { sfx.combo(2); vsToast(p.name + ' joined'); } }
@@ -3275,7 +3623,7 @@ function vsMsg(m) {
       break;
     }
     case 'left': vsToast(m.name + ' left'); if (VS.opp[m.id]) VS.opp[m.id].gone = true; break;
-    case 'err': VS.err = m.m; VS.busy = ''; vsClose(); VS.online = false; VS.screen = 'home'; break;
+    case 'err': VS.err = m.m; VS.busy = ''; vsClose(); VS.online = false; VS.screen = 'home'; VS.lastRoom = null; break;
     case 'go': vsGo(m); return;
     case 'p': { const o = VS.opp[m.id]; if (o) { o.c = m.c; o.b = m.b; } return; }
     case 'fin': {
@@ -3478,7 +3826,7 @@ function vsFrame(dt) {
   if (VS.closing) { const left = Math.max(0, Math.ceil(VS.closing - (now - VS.closingT0) / 1000)); st = (st ? st + ' · ' : '') + `finish closes in ${left}s`; }
   setT('vsLStat', st);
   // send my progress
-  if (VS.online && phase === 'run' && !(SP.cd > 0) && now - VS.sendT > 120) {
+  if (VS.online && phase === 'run' && !(SP.cd > 0) && now - VS.sendT > 250) {
     const msg = race ? raceYou() + '' : SP.bank.toFixed(1);
     if (msg !== VS.sent) { VS.sent = msg; VS.sendT = now; const ls = liveStats(); vsSend({ t: 'p', c: raceYou(), b: +SP.bank.toFixed(1), w: Math.round(ls.wpm), a: Math.round(ls.acc) }); }
   }
@@ -3486,7 +3834,6 @@ function vsFrame(dt) {
 }
 function vsTimers() {
   const now = performance.now();
-  if (VS.online && VS.ws && now - VS.pingT > 20000) { VS.pingT = now; vsSend({ t: 'ping' }); }
   if (page !== 'test') return;
   if (VS.screen === 'lobby') {
     const a = $('vsAuto');
@@ -3514,7 +3861,7 @@ function vsRender() {
   const seg = (act, opts, cur) => `<div class="vseg">${opts.map(([v, l]) => `<button data-vs="${act}:${v}" class="${String(cur) === String(v) ? 'on' : ''}">${l}</button>`).join('')}</div>`;
   const emotes = () => `<div class="vemotes">${VS_EMOTES.map((e, i) => `<button data-vs="emote:${i}">${e}</button>`).join('')}</div>`;
   if (s === 'home') {
-    const srv = vsServer(); vsName();
+    vsName();
     h = `<div class="vhero"><div class="vtitle">versus</div><div class="vsub">race real people or the friend next to you</div></div>
       <label class="vname">${vsSi('user', 15)}<input id="vsNameIn" class="sinput" maxlength="14" placeholder="your name" value="${esc(save.vs.name)}" autocomplete="off" spellcheck="false"></label>
       <div class="vcards">
@@ -3531,9 +3878,6 @@ function vsRender() {
         </div>
       </div>
       ${VS.busy ? `<div class="vmsg">${esc(VS.busy)}</div>` : ''}${VS.err ? `<div class="vmsg err">${esc(VS.err)}</div>` : ''}
-      <details class="vsrv"${!srv ? ' open' : ''}><summary>server${srv ? ' · connected to ' + esc(srv.replace(/^wss?:\/\//, '')) : ' · not set'}</summary>
-        <div class="vsrvb"><input id="vsSrvIn" class="sinput" placeholder="keyfall.yourname.workers.dev" value="${esc(S.vsServer)}" autocomplete="off" spellcheck="false"><button class="btn" data-vs="srv">save</button></div>
-        <div class="vnote">online matches run on your own keyfall server on Cloudflare. ${srv ? '' : 'put the server folder on Cloudflare once, then paste its address here.'}</div></details>
       <div class="vstat"><span><b>${save.vs.wins}</b> matches won</span><span><b>${save.vs.rounds}</b> rounds won</span><span><b>${save.vs.played}</b> played</span></div>`;
   } else if (s === 'lobby') {
     const amHost = VS.host === VS.id, n = VS.players.length;
@@ -3586,7 +3930,7 @@ function vsRender() {
       : `<div class="vl">round ${e.round} · ${e.kind === 'race' ? 'race' : 'survival battle'}</div><div class="vwin">${e.winner === VS.id && !local ? 'you win the round!' : esc(nameOf(e.winner)) + ' wins the round'}</div>`;
     const rows = (e.standings || []).map(r => `<div class="vres${!local && r.id === VS.id ? ' me' : ''}${r.place === 1 ? ' first' : ''}"><span class="vp">${ordinal(r.place)}</span><span class="vn">${esc(local ? r.name : r.id === VS.id ? 'you' : r.name)}</span>
       <span class="vt">${e.kind === 'race' ? (r.done ? r.time.toFixed(1) + 's' : 'dnf') : Math.round(r.time) + 's'}</span><span class="vw">${r.wpm} wpm</span><span class="va">${r.acc}%</span>${vsDots(winsOf(r.id), vsNeed())}</div>`).join('');
-    h = `<div class="vround">${head}<div class="vtable">${rows || '<div class="vnote">the match ended early.</div>'}</div>
+    h = `<div class="vround">${head}<div class="vtable">${rows || `<div class="vnote">${esc(e.why || 'the other players left')}, so the match ended early.</div>`}</div>
       ${e.over
         ? `<div class="vacts">${local ? '<button class="vbig" data-vs="lagain">play again<small>same players</small></button>' : `<button class="vbig" data-vs="again">rematch<small>back to the lobby</small></button>`}</div>`
         : local ? `<div class="vacts"><button class="vbig" data-vs="lnext">next round<small>round ${e.round + 1}</small></button></div>` : '<div class="vauto" id="vsNext"></div>'}
@@ -3611,7 +3955,6 @@ $('vs').addEventListener('click', e => {
       if (code.length < 4) { VS.err = 'type the 4-letter room code'; return vsRender(); }
       return vsConnect({ room: code });
     }
-    case 'srv': S.vsServer = ($('vsSrvIn').value || '').trim(); persist(); VS.err = ''; return vsRender();
     case 'local': vsSaveName(); return vsLocalSetup();
     case 'home': vsClose(); VS.online = false; return vsGoHome();
     case 'leave': return vsLeave();
@@ -3642,7 +3985,6 @@ $('vs').addEventListener('keydown', e => {
   if (e.key !== 'Enter' || e.target.tagName !== 'INPUT') return;
   e.preventDefault();
   if (e.target.id === 'vsCodeIn') $('vs').querySelector('[data-vs="join"]').click();
-  else if (e.target.id === 'vsSrvIn') $('vs').querySelector('[data-vs="srv"]').click();
   else e.target.blur();
 });
 $('vs').addEventListener('change', e => { if (e.target.id === 'vsNameIn') vsSaveName(); });
