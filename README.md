@@ -8,5 +8,3 @@ keyfall is a free touch-typing trainer that runs in your browser.
 - **Games:** races, survival, memory, an arcade mode and multiplayer to keep practice fun.
 
 Play: https://taylanthe10.github.io/typing-practice-for-ela/
-
-Made By Taylan Gurcan
