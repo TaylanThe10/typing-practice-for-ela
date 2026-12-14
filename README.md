@@ -7,6 +7,6 @@ keyfall is a free touch-typing trainer that runs in your browser.
 - **Speed tests:** timed and word-count tests, famous quotes and a daily challenge, with words per minute, accuracy and progress charts.
 - **Games:** races, survival, memory, an arcade mode and multiplayer to keep practice fun.
 
-Play: https://taylanthe10.github.io/keyfall/
+Play: https://taylanthe10.github.io/typing-practice-for-ela/
 
 Made By Taylan Gurcan
